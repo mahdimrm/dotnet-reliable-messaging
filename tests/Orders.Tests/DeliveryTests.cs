@@ -1,3 +1,4 @@
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Logging.Abstractions;
 using Orders.Messaging;
 using Orders.Ordering;
@@ -26,8 +27,13 @@ public sealed class DeliveryTests(Infrastructure infra) : IClassFixture<Infrastr
         _queue = new OrderQueue(_channel, NullLogger<OrderQueue>.Instance);
         await _channel.QueuePurgeAsync(OrderQueue.Ready);
         await _channel.QueuePurgeAsync(OrderQueue.Dead);
-        await using var reset = infra.Db.CreateCommand("TRUNCATE orders, outbox, inbox; UPDATE sales SET units = 0");
-        await reset.ExecuteNonQueryAsync();
+        await using var db = await infra.Db.CreateDbContextAsync();
+        await db.Outbox.ExecuteDeleteAsync();
+        await db.Orders.ExecuteDeleteAsync();
+        await db.Inbox.ExecuteDeleteAsync();
+        await db.Sales.ExecuteDeleteAsync();
+        db.Sales.Add(new SalesTotal());
+        await db.SaveChangesAsync();
     }
 
     public async Task DisposeAsync() => await _channel.DisposeAsync();
@@ -53,9 +59,9 @@ public sealed class DeliveryTests(Infrastructure infra) : IClassFixture<Infrastr
         await Assert.ThrowsAsync<RabbitMQ.Client.Exceptions.PublishReturnException>(
             () => _dispatcher.DispatchOneAsync(_queue.PublishAsync));
         Assert.Null(await _outbox.ClaimAsync());
-        await using var check = infra.Db.CreateCommand(
-            "SELECT last_error FROM outbox WHERE lease_id IS NULL AND published_at IS NULL");
-        Assert.Equal("PublishReturnException", await check.ExecuteScalarAsync());
+        await using var db = await infra.Db.CreateDbContextAsync();
+        var pending = await db.Outbox.SingleAsync(x => x.LeaseId == null && x.PublishedAt == null);
+        Assert.Equal("PublishReturnException", pending.LastError);
         await MakeDueAsync();
         await using var restored = await OrderQueue.OpenAsync(infra.Connection);
         var queue = new OrderQueue(restored, NullLogger<OrderQueue>.Instance);
@@ -171,27 +177,39 @@ public sealed class DeliveryTests(Infrastructure infra) : IClassFixture<Infrastr
     [Fact]
     public async Task An_outbox_write_failure_rolls_back_the_order()
     {
-        await using var block = infra.Db.CreateCommand(
-            "ALTER TABLE outbox ADD CONSTRAINT block_outbox CHECK (false)");
-        await block.ExecuteNonQueryAsync();
-        try
-        {
-            await Assert.ThrowsAsync<Npgsql.PostgresException>(() => _handler.HandleAsync(Command));
-            await using var count = infra.Db.CreateCommand("SELECT count(*) FROM orders");
-            Assert.Equal(0L, await count.ExecuteScalarAsync());
-        }
-        finally
-        {
-            await using var restore = infra.Db.CreateCommand("ALTER TABLE outbox DROP CONSTRAINT block_outbox");
-            await restore.ExecuteNonQueryAsync();
-        }
+        var handler = new PlaceOrderHandler(infra.CreateFactory(new InvalidPayloadInterceptor()));
+        await Assert.ThrowsAsync<DbUpdateException>(() => handler.HandleAsync(Command));
+
+        await using var db = await infra.Db.CreateDbContextAsync();
+        Assert.False(await db.Orders.AnyAsync());
+        Assert.False(await db.Outbox.AnyAsync());
+    }
+
+    [Fact]
+    public async Task Failed_projection_rolls_back_its_receipt_so_delivery_can_retry()
+    {
+        await using var db = await infra.Db.CreateDbContextAsync();
+        await db.Sales.ExecuteDeleteAsync();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _sales.ApplyAsync(_order));
+        Assert.False(await db.Inbox.AnyAsync());
+        db.Sales.Add(new SalesTotal());
+        await db.SaveChangesAsync();
+        Assert.True(await _sales.ApplyAsync(_order));
+        Assert.Equal(7, await _sales.UnitsAsync());
+    }
+
+    [Fact]
+    public async Task Concurrent_distinct_orders_do_not_lose_increments()
+    {
+        var orders = Enumerable.Range(1, 10).Select(i => new OrderPlaced(Guid.NewGuid(), i)).ToArray();
+        await Task.WhenAll(orders.Select(order => _sales.ApplyAsync(order)));
+        Assert.Equal(55, await _sales.UnitsAsync());
     }
 
     private async Task MakeDueAsync()
     {
-        await using var expire = infra.Db.CreateCommand(
-            "UPDATE outbox SET available_at = now() - interval '1 second' WHERE order_id = $1");
-        expire.Parameters.AddWithValue(_order.OrderId);
-        await expire.ExecuteNonQueryAsync();
+        await using var db = await infra.Db.CreateDbContextAsync();
+        await db.Outbox.Where(x => x.OrderId == _order.OrderId)
+            .ExecuteUpdateAsync(set => set.SetProperty(x => x.AvailableAt, DateTime.UnixEpoch));
     }
 }

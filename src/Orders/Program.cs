@@ -1,4 +1,4 @@
-using Npgsql;
+using Microsoft.EntityFrameworkCore;
 using OpenTelemetry;
 using OpenTelemetry.Trace;
 using Orders.Api;
@@ -13,12 +13,12 @@ var builder = WebApplication.CreateBuilder(args);
 string Required(string key) => builder.Configuration.GetConnectionString(key)
     ?? throw new InvalidOperationException($"Set ConnectionStrings__{key}.");
 
-builder.Services.AddSingleton(_ => NpgsqlDataSource.Create(Required("Postgres")));
+builder.Services.AddPooledDbContextFactory<OrdersDbContext>(options => options.UseNpgsql(Required("Postgres")));
 builder.Services.AddSingleton<PlaceOrderHandler>();
 builder.Services.AddSingleton<OutboxStore>();
 builder.Services.AddSingleton<OutboxDispatcher>();
 builder.Services.AddSingleton<SalesProjection>();
-builder.Services.AddSingleton(new ConnectionFactory
+builder.Services.AddSingleton(_ => new ConnectionFactory
 {
     Uri = new Uri(Required("Rabbit")),
     AutomaticRecoveryEnabled = false // Relay recreates the channel after a failed delivery.
@@ -31,6 +31,12 @@ using var traces = Sdk.CreateTracerProviderBuilder()
     .Build();
 
 var app = builder.Build();
-await Database.InitializeAsync(app.Services.GetRequiredService<NpgsqlDataSource>());
+if (args is ["--migrate"])
+{
+    var factory = app.Services.GetRequiredService<IDbContextFactory<OrdersDbContext>>();
+    await using var db = await factory.CreateDbContextAsync();
+    await db.Database.MigrateAsync();
+    return;
+}
 app.MapOrders();
 app.Run();

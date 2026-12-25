@@ -2,7 +2,7 @@ using Orders.Ordering;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
-using Npgsql;
+using Orders.Persistence;
 using RabbitMQ.Client;
 
 namespace Orders.Messaging;
@@ -77,7 +77,7 @@ public sealed class OrderQueue(IChannel channel, ILogger<OrderQueue> log)
                 span?.SetTag("order.duplicate", !applied);
                 break;
             }
-            catch (Exception ex) when (ex is NpgsqlException { IsTransient: true } or TimeoutException)
+            catch (Exception ex) when (DatabaseErrors.IsTransient(ex))
             {
                 log.LogWarning("Projection timed out or lost connectivity for {Id}, attempt {Attempt}",
                     order.OrderId, attempt);

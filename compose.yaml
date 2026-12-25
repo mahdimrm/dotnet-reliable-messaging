@@ -19,6 +19,14 @@ services:
       interval: 3s
       timeout: 5s
       retries: 30
+  migrate:
+    build: .
+    command: ["--migrate"]
+    environment:
+      ConnectionStrings__Postgres: Host=db;GSS Encryption Mode=Disable;Database=orders;Username=orders;Password=${DB_PASSWORD}
+    depends_on:
+      db:
+        condition: service_healthy
   api:
     build: .
     ports:
@@ -30,5 +38,7 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
       broker:
         condition: service_healthy

@@ -50,14 +50,16 @@ sequenceDiagram
     C->>R: Acknowledge
 ```
 
-**One business effect across multiple deliveries.** The client supplies a UUID in `PUT /orders/{id}` and a JSON body such as `{"units":7}`. Each immutable order produces one event, so the order ID is also its message ID. A unique inbox key gates the sales increment in the same SQL statement. Concurrent consumers cannot both increment the counter. `GET /sales` reports the latest committed projection, which can lag behind accepted orders.
+**One business effect across multiple deliveries.** The client supplies a UUID in `PUT /orders/{id}` and a JSON body such as `{"units":7}`. Each immutable order produces one event, so the order ID is also its message ID. An explicit EF Core transaction commits the unique inbox receipt and sales increment together. Concurrent consumers cannot both increment the counter. `GET /sales` reports the latest committed projection, which can lag behind accepted orders.
 
-## From command to delivery
+## Implementation rules
 
-1. The [HTTP endpoint](src/Orders/Api/OrderEndpoints.cs) turns the client request into a [PlaceOrder command](src/Orders/Ordering/PlaceOrder.cs). The [handler](src/Orders/Ordering/PlaceOrderHandler.cs) writes the order and an immutable JSON snapshot of the event in one SQL statement. A failed outbox insert rolls back both writes.
-2. [OutboxStore](src/Orders/Outbox/OutboxStore.cs) selects a due event with `FOR UPDATE SKIP LOCKED`, assigns a fresh lease ID and returns the event in one statement. The database releases the row lock before RabbitMQ sees the message.
-3. [OutboxDispatcher](src/Orders/Outbox/OutboxDispatcher.cs) waits up to five seconds for a confirmed, routable publish. Completion and retry both require the current lease ID. A worker that finishes late cannot overwrite a newer claim.
-4. [OrderQueue](src/Orders/Messaging/OrderQueue.cs) acknowledges the delivery after [SalesProjection](src/Orders/Sales/SalesProjection.cs) commits the inbox record and sales increment.
+1. **Commit the order and event together.** The [command handler](src/Orders/Ordering/PlaceOrderHandler.cs) stages the order and an immutable event snapshot in one EF Core context and calls `SaveChangesAsync` once. The database key decides which request wins. Compare the stored quantity before accepting a duplicate.
+2. **Claim work before publishing.** [OutboxStore](src/Orders/Outbox/OutboxStore.cs) reads the oldest eligible candidate and conditionally updates its lease, attempt number and next eligible time. Only the worker that updates one row may publish. Close the context before broker I/O.
+3. **Require a confirmed, routable publish.** The [dispatcher](src/Orders/Outbox/OutboxDispatcher.cs) completes or reschedules a row only when the current lease ID matches. A late worker cannot overwrite another worker’s claim.
+4. **Commit before acknowledging.** [SalesProjection](src/Orders/Sales/SalesProjection.cs) inserts the inbox receipt and increments the total with `ExecuteUpdateAsync` in the same transaction. An atomic increment preserves concurrent updates from different orders. [OrderQueue](src/Orders/Messaging/OrderQueue.cs) acknowledges the delivery after commit.
+
+Each operation obtains its own context from the pooled [OrdersDbContext](src/Orders/Persistence/OrdersDbContext.cs) factory. The HTTP handler and background worker never share tracked entities.
 
 ### Recovering a stalled delivery
 
@@ -68,13 +70,16 @@ sequenceDiagram
 | Publish succeeds but completion fails | The next worker may publish the same event again. The inbox prevents a second increment. |
 | Projection times out | Retry twice, after 100 ms and 200 ms. Park exhausted or malformed messages in `orders.dead.v1` before acknowledging the original. |
 
-Inspect outstanding work during an outage.
+## Deploy the schema before the service
+
+Compose runs the EF Core [migrations](src/Orders/Persistence/Migrations) as a separate one-shot job before starting the API. To check for model changes, run the following from the repository root.
 
 ```sh
-docker compose exec db psql -U orders -c '
-  SELECT order_id, attempts, available_at, lease_id, last_error
-  FROM outbox WHERE published_at IS NULL ORDER BY available_at'
+dotnet tool restore
+ConnectionStrings__Postgres='Host=localhost;Database=orders' dotnet ef migrations has-pending-model-changes --project src/Orders
 ```
+
+The initial migration targets an empty database. If you have an older development database created before EF migrations, use a fresh Compose project for the drill. Preserve any data you need before switching. The migration does not import unversioned schemas.
 
 [DeliveryTests](tests/Orders.Tests/DeliveryTests.cs) interrupt both commit boundaries, remove the destination queue, force an insert failure, race ten writers and ten consumers, and simulate a late completion after another worker has taken the lease.
 

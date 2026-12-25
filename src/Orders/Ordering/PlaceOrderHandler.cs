@@ -1,37 +1,33 @@
 using System.Diagnostics;
-using System.Text.Json;
-using Npgsql;
-using NpgsqlTypes;
+using Microsoft.EntityFrameworkCore;
+using Orders.Outbox;
+using Orders.Persistence;
 
 namespace Orders.Ordering;
 
-public sealed class PlaceOrderHandler(NpgsqlDataSource db)
+public sealed class PlaceOrderHandler(IDbContextFactory<OrdersDbContext> contexts)
 {
     public async Task<Placement> HandleAsync(PlaceOrder command, CancellationToken ct = default)
     {
         if (!command.IsValid) throw new ArgumentException("Invalid order ID or quantity.", nameof(command));
 
-        var placed = new OrderPlaced(command.OrderId, command.Units);
+        await using var db = await contexts.CreateDbContextAsync(ct);
+        var order = new Order { Id = command.OrderId, Units = command.Units };
+        var placed = new OrderPlaced(order.Id, order.Units);
+        db.Orders.Add(order);
+        db.Outbox.Add(OutboxMessage.For(placed, Activity.Current?.Id));
 
-        // A duplicate order leaves the CTE empty, so it cannot enqueue another event.
-        await using var insert = db.CreateCommand("""
-            WITH created AS (
-                INSERT INTO orders (id, units) VALUES ($1, $2)
-                ON CONFLICT (id) DO NOTHING RETURNING id
-            )
-            INSERT INTO outbox (order_id, payload, trace_parent)
-            SELECT id, $3, $4 FROM created
-            """);
-        insert.Parameters.AddWithValue(command.OrderId);
-        insert.Parameters.AddWithValue(command.Units);
-        insert.Parameters.AddWithValue(NpgsqlDbType.Jsonb, JsonSerializer.Serialize(placed));
-        insert.Parameters.AddWithValue(Activity.Current?.Id ?? "");
-        if (await insert.ExecuteNonQueryAsync(ct) == 1) return Placement.Created;
-
-        // A fresh statement sees the winning transaction after ON CONFLICT has waited for it.
-        await using var existing = db.CreateCommand("SELECT units FROM orders WHERE id = $1");
-        existing.Parameters.AddWithValue(command.OrderId);
-        return (int)(await existing.ExecuteScalarAsync(ct))! == command.Units
-            ? Placement.Duplicate : Placement.Conflict;
+        try
+        {
+            // One SaveChanges transaction commits both the order and its event.
+            await db.SaveChangesAsync(ct);
+            return Placement.Created;
+        }
+        catch (DbUpdateException ex) when (ex.IsDuplicateKey())
+        {
+            var existing = await db.Orders.AsNoTracking().SingleOrDefaultAsync(x => x.Id == order.Id, ct);
+            if (existing is null) throw;
+            return existing.Units == order.Units ? Placement.Duplicate : Placement.Conflict;
+        }
     }
 }

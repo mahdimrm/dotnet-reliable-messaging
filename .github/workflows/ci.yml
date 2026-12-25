@@ -12,6 +12,11 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: 10.0.x
+      - name: Pull database and broker images before starting Testcontainers
+        run: |
+          for image in postgres:16-alpine rabbitmq:management-alpine; do
+            docker pull "$image" || { sleep 5 && docker pull "$image"; }
+          done
       - run: dotnet test -c Release
       - run: ./setup.sh
       - run: ./verify.sh

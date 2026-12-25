@@ -1,8 +1,10 @@
+using Orders.Outbox;
+using Orders.Sales;
 using RabbitMQ.Client;
 
-namespace Orders;
+namespace Orders.Messaging;
 
-public sealed class Relay(OrderStore store, ConnectionFactory broker,
+public sealed class Relay(OutboxDispatcher dispatcher, SalesProjection sales, ConnectionFactory broker,
     ILogger<OrderQueue> queueLog, ILogger<Relay> log) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -16,8 +18,8 @@ public sealed class Relay(OrderStore store, ConnectionFactory broker,
                 var queue = new OrderQueue(channel, queueLog);
                 while (!stoppingToken.IsCancellationRequested)
                 {
-                    var sent = await store.DispatchOneAsync(queue.PublishAsync, stoppingToken);
-                    var consumed = await queue.ConsumeOneAsync(store.ApplyAsync, stoppingToken);
+                    var sent = await dispatcher.DispatchOneAsync(queue.PublishAsync, stoppingToken);
+                    var consumed = await queue.ConsumeOneAsync(sales.ApplyAsync, stoppingToken);
                     if (!sent && !consumed) await Task.Delay(250, stoppingToken);
                 }
             }

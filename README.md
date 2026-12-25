@@ -39,11 +39,11 @@ sequenceDiagram
     participant C as Consumer
     A->>D: Commit order and outbox row together
     A-->>A: Return 202
-    P->>D: Lock a pending row
+    P->>D: Claim an event for 30 seconds
     P->>R: Publish persistent message
     R-->>P: Confirm
     Note over P,D: Crash here causes a second publish
-    P->>D: Commit published timestamp
+    P->>D: Complete only if lease ID still matches
     R->>C: Deliver order
     C->>D: Insert inbox ID and increment sales atomically
     Note over C,R: Crash here causes redelivery
@@ -52,10 +52,31 @@ sequenceDiagram
 
 **One business effect across multiple deliveries.** The client supplies a UUID in `PUT /orders/{id}` and a JSON body such as `{"units":7}`. Each immutable order produces one event, so the order ID is also its message ID. A unique inbox key gates the sales increment in the same SQL statement. Concurrent consumers cannot both increment the counter. `GET /sales` reports the latest committed projection, which can lag behind accepted orders.
 
-- [OrderStore](src/Orders/OrderStore.cs) contains both atomic SQL statements and the outbox lock.
-- [OrderQueue](src/Orders/OrderQueue.cs) requires a routable message and broker confirmation. It retries transient projection failures twice, after 100 ms and 200 ms. Malformed messages and exhausted retries go to `orders.dead.v1`. The consumer confirms the parked copy before acknowledging the original.
-- [Relay](src/Orders/Relay.cs) recreates the connection and channel on failure. Unacknowledged deliveries can return to the queue. A failed publish leaves the outbox row pending.
-- [DeliveryTests](tests/Orders.Tests/DeliveryTests.cs) interrupt both commit boundaries, remove the destination queue, race ten writers and ten consumers, and check retry and parking behavior.
+## From command to delivery
+
+1. The [HTTP endpoint](src/Orders/Api/OrderEndpoints.cs) turns the client request into a [PlaceOrder command](src/Orders/Ordering/PlaceOrder.cs). The [handler](src/Orders/Ordering/PlaceOrderHandler.cs) writes the order and an immutable JSON snapshot of the event in one SQL statement. A failed outbox insert rolls back both writes.
+2. [OutboxStore](src/Orders/Outbox/OutboxStore.cs) selects a due event with `FOR UPDATE SKIP LOCKED`, assigns a fresh lease ID and returns the event in one statement. The database releases the row lock before RabbitMQ sees the message.
+3. [OutboxDispatcher](src/Orders/Outbox/OutboxDispatcher.cs) waits up to five seconds for a confirmed, routable publish. Completion and retry both require the current lease ID. A worker that finishes late cannot overwrite a newer claim.
+4. [OrderQueue](src/Orders/Messaging/OrderQueue.cs) acknowledges the delivery after [SalesProjection](src/Orders/Sales/SalesProjection.cs) commits the inbox record and sales increment.
+
+### Recovering a stalled delivery
+
+| Failure | Recovery |
+| --- | --- |
+| Publisher receives a failure | Save the exception type and retry after 1, 2, 4, 8, 16, 32, then 60 seconds. |
+| Publisher disappears | After 30 seconds another worker can claim the event. PostgreSQL supplies the clock. |
+| Publish succeeds but completion fails | The next worker may publish the same event again. The inbox prevents a second increment. |
+| Projection times out | Retry twice, after 100 ms and 200 ms. Park exhausted or malformed messages in `orders.dead.v1` before acknowledging the original. |
+
+Inspect outstanding work during an outage.
+
+```sh
+docker compose exec db psql -U orders -c '
+  SELECT order_id, attempts, available_at, lease_id, last_error
+  FROM outbox WHERE published_at IS NULL ORDER BY available_at'
+```
+
+[DeliveryTests](tests/Orders.Tests/DeliveryTests.cs) interrupt both commit boundaries, remove the destination queue, force an insert failure, race ten writers and ten consumers, and simulate a late completion after another worker has taken the lease.
 
 ## Run integration tests
 
@@ -63,8 +84,8 @@ With Docker running and the .NET 10 SDK installed, run `dotnet test -c Release`.
 
 ## Design limits
 
-The sample uses one process, one polling relay and one aggregate row. Holding a row lock while waiting for confirmation simplifies recovery but occupies a database connection. A five-second publish timeout bounds that wait. At higher throughput, measure contention before moving to batched claims and leases.
+The sample uses one process, one polling relay and one aggregate row. A worker claims one event at a time to keep the lifetime of each lease predictable. Multiple workers can claim different events concurrently. Completion order can differ from insertion order, which is safe here because addition is commutative.
 
-The delivery guarantee depends on retaining inbox IDs and durable broker state. Parked messages need operator review and replay. Retries reset on process restart. If more event types are added per order, each needs its own stable ID. A remote payment or email provider would need its own idempotency strategy.
+The delivery guarantee depends on retaining inbox IDs and durable broker state. Parked messages need operator review and replay. Publisher attempts survive restarts. Consumer retry counts reset on redelivery. If more event types are added per order, each needs its own stable ID. A remote payment or email provider would need its own idempotency strategy.
 
 This local exercise omits authentication, broker clustering, automated retention and production secret management.

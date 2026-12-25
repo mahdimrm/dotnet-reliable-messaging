@@ -2,8 +2,8 @@
 !src/
 !src/Orders/
 !src/Orders/*.csproj
-!src/Orders/*.cs
-!src/Orders/*.sql
+!src/Orders/**/*.cs
+!src/Orders/**/*.sql
 
 **/bin/
 **/obj/

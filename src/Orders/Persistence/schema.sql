@@ -10,7 +10,6 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at timestamptz NOT NULL DEFAULT now(),
     published_at timestamptz
 );
-CREATE INDEX IF NOT EXISTS pending_events ON outbox (created_at) WHERE published_at IS NULL;
 
 CREATE TABLE IF NOT EXISTS inbox (
     order_id uuid PRIMARY KEY,
@@ -22,3 +21,21 @@ CREATE TABLE IF NOT EXISTS sales (
     units bigint NOT NULL DEFAULT 0
 );
 INSERT INTO sales DEFAULT VALUES ON CONFLICT DO NOTHING;
+
+-- Upgrade the original ID-only outbox. Existing orders are immutable.
+ALTER TABLE outbox
+    ADD COLUMN IF NOT EXISTS payload jsonb,
+    ADD COLUMN IF NOT EXISTS lease_id uuid,
+    ADD COLUMN IF NOT EXISTS available_at timestamptz NOT NULL DEFAULT now(),
+    ADD COLUMN IF NOT EXISTS attempts integer NOT NULL DEFAULT 0,
+    ADD COLUMN IF NOT EXISTS last_error text;
+
+UPDATE outbox e
+SET payload = jsonb_build_object('OrderId', o.id, 'Units', o.units)
+FROM orders o
+WHERE e.order_id = o.id AND e.payload IS NULL;
+
+ALTER TABLE outbox ALTER COLUMN payload SET NOT NULL;
+DROP INDEX IF EXISTS pending_events;
+CREATE INDEX IF NOT EXISTS outbox_due ON outbox (available_at, created_at, order_id)
+    WHERE published_at IS NULL;

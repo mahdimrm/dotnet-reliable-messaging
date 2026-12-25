@@ -1,10 +1,11 @@
+using Orders.Ordering;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
 using RabbitMQ.Client;
 
-namespace Orders;
+namespace Orders.Messaging;
 
 public sealed class OrderQueue(IChannel channel, ILogger<OrderQueue> log)
 {
